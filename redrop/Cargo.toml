@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["async", "drop", "cleanup", "proc-macro"]
+categories = ["asynchronous", "rust-patterns"]
 
 [dependencies]
 redrop-macros = { path = "../redrop-macros", version = "0.1.0" }

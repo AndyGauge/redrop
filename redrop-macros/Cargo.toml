@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Proc-macro implementation for redrop; use the `redrop` crate, not this one directly."
+repository.workspace = true
+readme = "../README.md"
 
 [lib]
 proc-macro = true
