@@ -1,0 +1,11 @@
+base_url = "https://AndyGauge.github.io/redrop"
+title = "redrop, a gentle walkthrough"
+description = "A slow, step-by-step tour of closing the async-Drop gap with redrop."
+compile_sass = false
+build_search_index = false
+generate_feeds = false
+
+[markdown.highlighting]
+theme = "Dracula"
+
+[extra]

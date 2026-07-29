@@ -1,0 +1,12 @@
+[package]
+name = "redrop-showcase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+redrop = { path = "../redrop", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

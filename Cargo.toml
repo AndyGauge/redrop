@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["redrop", "redrop-macros", "showcase"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AndyGauge/redrop"
+description = "A proc-macro-driven collector that closes the async-Drop-must-implement-Drop gap by queuing and scheduling async cleanup during synchronous drop."

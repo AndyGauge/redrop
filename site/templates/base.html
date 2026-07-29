@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ config.title }}{% endblock title %}</title>
+<meta name="description" content="{{ config.description }}">
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1b1f23;
+    --bg: #ffffff;
+    --muted: #57606a;
+    --accent: #7c3aed;
+    --border: #d0d7de;
+    --code-bg: #f6f8fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e6edf3;
+      --bg: #0d1117;
+      --muted: #9198a1;
+      --accent: #b794f6;
+      --border: #30363d;
+      --code-bg: #161b22;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+    line-height: 1.65;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1rem 1.5rem;
+    border-bottom: 1px solid var(--border);
+  }
+  header a.brand { font-weight: 700; font-size: 1.1rem; color: var(--fg); }
+  header nav a { margin-left: 1.25rem; color: var(--muted); font-weight: 600; }
+  main {
+    max-width: 42rem;
+    margin: 0 auto;
+    padding: 2.5rem 1.5rem 5rem;
+  }
+  h1 { font-size: 1.9rem; margin-top: 0; }
+  h2 { font-size: 1.35rem; margin-top: 2.2rem; }
+  p, li { color: var(--fg); }
+  code {
+    background: var(--code-bg);
+    border-radius: 4px;
+    padding: 0.15em 0.4em;
+    font-size: 0.9em;
+  }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1rem;
+    overflow-x: auto;
+  }
+  pre code { background: none; padding: 0; }
+  blockquote {
+    margin: 1.5rem 0;
+    padding: 0.25rem 1rem;
+    border-left: 3px solid var(--accent);
+    color: var(--muted);
+  }
+  .chapters { padding-left: 1.25rem; }
+  .chapters li { margin-bottom: 0.5rem; }
+  .pager {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 3rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--border);
+    font-weight: 600;
+  }
+  .pager .spacer { flex: 1; }
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.85rem;
+    padding: 2rem 1.5rem;
+  }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="{{ get_url(path='@/_index.md') }}">redrop</a>
+  <nav>
+    <a href="{{ get_url(path='@/tutorial/_index.md') }}">Tutorial</a>
+    <a href="https://github.com/AndyGauge/redrop">GitHub</a>
+  </nav>
+</header>
+<main>
+{% block content %}{% endblock content %}
+</main>
+<footer>
+  A slow, gentle walkthrough of <a href="https://github.com/AndyGauge/redrop">redrop</a>.
+</footer>
+</body>
+</html>

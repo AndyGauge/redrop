@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} · {{ config.title }}{% endblock title %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{{ page.content | safe }}
+</article>
+<div class="pager">
+  {% if page.lower %}<a href="{{ page.lower.permalink }}">&larr; {{ page.lower.title }}</a>{% endif %}
+  <span class="spacer"></span>
+  {% if page.higher %}<a href="{{ page.higher.permalink }}">{{ page.higher.title }} &rarr;</a>{% endif %}
+</div>
+{% endblock content %}

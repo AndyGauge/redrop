@@ -1,0 +1,10 @@
+# Configuration for redrop's async-drop collector.
+#
+# This lives here, outside src/main.rs, on purpose: it's the thing you're most likely to want to
+# retune per-environment (a beefy server vs. a laptop, a burst-y batch job vs. a steady service)
+# without recompiling or touching the code that defines what gets cleaned up.
+
+[collector]
+# How many async_drop() cleanups redrop is allowed to run at the same time. The rest queue up
+# and wait their turn. Try dropping this to 1 and re-running the showcase to feel the difference.
+concurrency_limit = 8
