@@ -52,6 +52,17 @@
 //! rather than letting them pile up until `shutdown` is called. [`shutdown`] still exists under
 //! the `tokio` feature and is still how you guarantee every queued and in-flight cleanup has
 //! actually finished before the process exits — call it last.
+//!
+//! # Observability
+//!
+//! [`stats`] gives you a snapshot of the collector's current load — how many drops are waiting
+//! for a slot, how many are running, and how many have finished in total — [`completed_in_last`]
+//! answers "how many finished in the last X ms," and [`average_lag_in_last`] answers "how long is
+//! it taking, lately, between something being dropped and its cleanup actually finishing." All
+//! three are best-effort: by the time you read the result, reality has already moved on. With the
+//! `tokio` feature, [`start_periodic_reporting`] pushes [`stats`] snapshots to a callback of your
+//! choice on an interval — [`DEFAULT_REPORTING_INTERVAL`] is 5 seconds — instead of you having to
+//! poll for them.
 #![warn(missing_docs)]
 
 // Lets generated code refer to this crate as `::redrop` even when it's invoked from within
@@ -61,9 +72,11 @@ extern crate self as redrop;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub use redrop_macros::async_drop;
 
@@ -114,11 +127,168 @@ fn concurrency_limit() -> usize {
     CONCURRENCY_LIMIT.load(Ordering::Relaxed)
 }
 
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static COMPLETED_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+/// One collected drop's progress through the pipeline. Each phase carries forward everything the
+/// previous phase knew, adding one more timestamp, so by the time a drop reaches `Finished` it
+/// holds the whole timeline: when it was diverted, when it actually started running, and when it
+/// finished. That's what lets us report the "lag" between something being dropped and its async
+/// cleanup actually being done, instead of just a raw completion count.
+enum DropPhase {
+    /// Diverted by the generated `Drop::drop`; not yet admitted to run.
+    Queued { queued_at: Instant },
+    /// Admitted; `async_drop()` is actually executing now.
+    Running { queued_at: Instant, started_at: Instant },
+    /// Done. Carries the full timeline for [`record_completion`].
+    Finished {
+        queued_at: Instant,
+        started_at: Instant,
+        finished_at: Instant,
+    },
+}
+
+impl DropPhase {
+    fn queued_now() -> Self {
+        DropPhase::Queued { queued_at: Instant::now() }
+    }
+
+    /// Queued -> Running, capturing "now" as when it actually started. Called as the first thing
+    /// inside the wrapped future's body, so "now" here really is first-poll time, not enqueue
+    /// time -- however long the value sat waiting for a concurrency slot doesn't get folded in.
+    fn start(self) -> Self {
+        match self {
+            DropPhase::Queued { queued_at } => {
+                DropPhase::Running { queued_at, started_at: Instant::now() }
+            }
+            already_past_queued => already_past_queued,
+        }
+    }
+
+    /// Running -> Finished, capturing "now" as when `async_drop()` actually returned.
+    fn finish(self) -> Self {
+        match self {
+            DropPhase::Running { queued_at, started_at } => DropPhase::Finished {
+                queued_at,
+                started_at,
+                finished_at: Instant::now(),
+            },
+            already_past_running => already_past_running,
+        }
+    }
+}
+
+/// Wraps a collected drop's future so it tracks its own [`DropPhase`] and records the finished
+/// timeline, instead of `pump` having to know anything about timing.
+fn track(fut: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
+    let phase = DropPhase::queued_now();
+    Box::pin(async move {
+        let phase = phase.start();
+        fut.await;
+        if let DropPhase::Finished { queued_at, started_at, finished_at } = phase.finish() {
+            record_completion(queued_at, started_at, finished_at);
+        }
+    })
+}
+
+// Bounds how much completion history `completed_in_last`/`average_lag_in_last` can see. A query
+// window reaching further back than the current throughput allows for this many entries will
+// undercount -- documented on those functions themselves.
+const COMPLETION_LOG_CAPACITY: usize = 4096;
+
+struct Completion {
+    finished_at: Instant,
+    /// Time spent waiting for a concurrency slot before `async_drop()` started.
+    queue_wait: Duration,
+    /// Time `async_drop()` itself took to run.
+    run_duration: Duration,
+}
+
+static COMPLETION_LOG: Mutex<VecDeque<Completion>> = Mutex::new(VecDeque::new());
+
+fn record_completion(queued_at: Instant, started_at: Instant, finished_at: Instant) {
+    COMPLETED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let completion = Completion {
+        finished_at,
+        queue_wait: started_at.saturating_duration_since(queued_at),
+        run_duration: finished_at.saturating_duration_since(started_at),
+    };
+    let mut log = COMPLETION_LOG.lock().unwrap();
+    log.push_back(completion);
+    if log.len() > COMPLETION_LOG_CAPACITY {
+        log.pop_front();
+    }
+}
+
+/// A snapshot of the collector's current load, for observability -- not used internally for any
+/// scheduling decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Async drops collected but not yet admitted into the running set, waiting for a free slot
+    /// under [`set_concurrency_limit`].
+    pub queued: usize,
+    /// Async drops currently running.
+    pub in_flight: usize,
+    /// Total async drops that have finished since the process started.
+    pub completed: usize,
+}
+
+/// A snapshot of the collector's current load: how many async drops are waiting for a slot, how
+/// many are currently running, and how many have finished in total.
+///
+/// This is best-effort observability, not a guarantee -- by the time you read the returned
+/// [`Stats`], reality has already moved on.
+pub fn stats() -> Stats {
+    let collector = collector();
+    Stats {
+        queued: collector.receiver.len(),
+        in_flight: IN_FLIGHT.load(Ordering::Relaxed),
+        completed: COMPLETED_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+/// How many async drops finished within the last `window`.
+///
+/// Useful for eyeballing throughput ("how many drops in the last 500ms") without wiring up a
+/// separate metrics pipeline. This is approximate and bounded: redrop only retains the most
+/// recent 4096 completion timestamps, so a `window` that reaches back further than sustained
+/// throughput allows for that many completions will undercount.
+pub fn completed_in_last(window: Duration) -> usize {
+    let now = Instant::now();
+    let log = COMPLETION_LOG.lock().unwrap();
+    log.iter()
+        .rev()
+        .take_while(|c| now.saturating_duration_since(c.finished_at) <= window)
+        .count()
+}
+
+/// The average "lag" for drops that finished in the last `window`: the time between a value
+/// being dropped (diverted to the collector) and its async cleanup actually finishing --
+/// queue wait plus run time. `None` if nothing completed in that window.
+///
+/// This is the number the collector exists to keep bounded: not whether cleanup runs, but how
+/// long it takes to actually happen after something goes out of scope. Subject to the same
+/// retained-history bound as [`completed_in_last`].
+pub fn average_lag_in_last(window: Duration) -> Option<Duration> {
+    let now = Instant::now();
+    let log = COMPLETION_LOG.lock().unwrap();
+    let (total, count) = log
+        .iter()
+        .rev()
+        .take_while(|c| now.saturating_duration_since(c.finished_at) <= window)
+        .fold((Duration::ZERO, 0u32), |(total, count), c| {
+            (total + c.queue_wait + c.run_duration, count + 1)
+        });
+    (count > 0).then(|| total / count)
+}
+
 struct Collector {
     sender: async_channel::Sender<BoxFuture<'static, ()>>,
     receiver: async_channel::Receiver<BoxFuture<'static, ()>>,
     #[cfg(feature = "tokio")]
     daemon: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(feature = "tokio")]
+    reporter: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 static COLLECTOR: OnceLock<Collector> = OnceLock::new();
@@ -131,8 +301,41 @@ fn collector() -> &'static Collector {
             receiver,
             #[cfg(feature = "tokio")]
             daemon: std::sync::Mutex::new(None),
+            #[cfg(feature = "tokio")]
+            reporter: std::sync::Mutex::new(None),
         }
     })
+}
+
+/// A reasonable default interval for [`start_periodic_reporting`] if you don't have a more
+/// specific one in mind.
+#[cfg(feature = "tokio")]
+pub const DEFAULT_REPORTING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Starts (or replaces) a background task that calls `report` with a [`stats`] snapshot every
+/// `interval`, until [`shutdown`] is called.
+///
+/// Requires the `tokio` feature and, like `tokio::spawn`, must be called from inside a running
+/// Tokio runtime -- unlike the background daemon that drains the queue, this is something you're
+/// explicitly asking for, so redrop doesn't try to quietly retry it later the way it does for
+/// that daemon; it just spawns.
+///
+/// Calling this again replaces the previous reporter (stopping it) rather than running both.
+/// `report` is a plain synchronous callback -- print a line, increment a metric, whatever your
+/// observability setup wants -- called on the reporting task, never overlapping with itself.
+#[cfg(feature = "tokio")]
+pub fn start_periodic_reporting(interval: Duration, report: impl Fn(Stats) + Send + 'static) {
+    let collector = collector();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            report(stats());
+        }
+    });
+    let mut guard = collector.reporter.lock().unwrap();
+    if let Some(old) = guard.replace(handle) {
+        old.abort();
+    }
 }
 
 /// If the `tokio` feature is enabled and we're currently inside a Tokio runtime, makes sure the
@@ -170,7 +373,7 @@ where
     #[cfg(feature = "tokio")]
     ensure_daemon(collector);
 
-    if collector.sender.try_send(Box::pin(fut)).is_err() {
+    if collector.sender.try_send(track(Box::pin(fut))).is_err() {
         #[cfg(debug_assertions)]
         eprintln!(
             "redrop: a value was dropped after redrop::shutdown() had already completed; \
@@ -191,13 +394,19 @@ async fn pump(receiver: async_channel::Receiver<BoxFuture<'static, ()>>) {
             // Either there's no more new work coming, or we're at capacity: the only way to
             // make progress is to wait for something already running to finish.
             in_flight.select_next_some().await;
+            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
 
         futures::select_biased! {
-            _ = in_flight.select_next_some() => {}
+            _ = in_flight.select_next_some() => {
+                IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+            }
             received = receiver.recv().fuse() => match received {
-                Ok(fut) => in_flight.push(fut),
+                Ok(fut) => {
+                    in_flight.push(fut);
+                    IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(_) => closed = true,
             },
         }
@@ -210,13 +419,17 @@ async fn pump(receiver: async_channel::Receiver<BoxFuture<'static, ()>>) {
 /// Call this once, as the last thing before your program (or the scope you're using redrop for)
 /// exits. Safe to call more than once; later calls resolve immediately once the queue is empty.
 /// Any value dropped after `shutdown` has returned will not have its async cleanup run — see
-/// [`enqueue`].
+/// [`enqueue`]. Also stops a [`start_periodic_reporting`] reporter, if one is running.
 pub async fn shutdown() {
     let collector = collector();
     collector.sender.close();
 
     #[cfg(feature = "tokio")]
     {
+        if let Some(reporter) = collector.reporter.lock().unwrap().take() {
+            reporter.abort();
+        }
+
         let handle = collector.daemon.lock().unwrap().take();
         if let Some(handle) = handle {
             let _ = handle.await;
@@ -286,6 +499,35 @@ mod tests {
         assert!(
             MAX_CONCURRENT.load(Ordering::SeqCst) <= LIMIT,
             "collector let more than the configured limit run at once"
+        );
+
+        let after = stats();
+        assert_eq!(after.queued, 0, "nothing should still be waiting for a slot");
+        assert_eq!(after.in_flight, 0, "nothing should still be running");
+        assert_eq!(after.completed, N, "stats().completed should match what actually ran");
+
+        assert_eq!(
+            completed_in_last(Duration::from_secs(60)),
+            N,
+            "a generous window should see every completion that just happened"
+        );
+        assert!(
+            average_lag_in_last(Duration::from_secs(60)).is_some(),
+            "there was clearly load in the last minute"
+        );
+
+        // Give real wall-clock time a chance to move past the completions we just recorded, then
+        // confirm a narrow window correctly excludes them instead of always reporting everything.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            completed_in_last(Duration::from_millis(1)),
+            0,
+            "completions from 50ms ago shouldn't count in a 1ms window"
+        );
+        assert_eq!(
+            average_lag_in_last(Duration::from_millis(1)),
+            None,
+            "no completions in a 1ms window means no average to report"
         );
     }
 }

@@ -34,7 +34,29 @@ async fn background_daemon_drains_without_explicit_shutdown() {
         "background daemon should have drained the queue on its own"
     );
 
-    // shutdown() must still be safe to call afterwards and resolve immediately.
+    // start_periodic_reporting: a callback should fire on the configured interval, on its own,
+    // without anything else driving it.
+    static REPORTS: AtomicUsize = AtomicUsize::new(0);
+    redrop::start_periodic_reporting(Duration::from_millis(30), |stats| {
+        assert_eq!(stats.queued, 0, "nothing should be queued at this point in the test");
+        assert_eq!(stats.in_flight, 0, "nothing should be in flight at this point in the test");
+        REPORTS.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reports_before_shutdown = REPORTS.load(Ordering::SeqCst);
+    assert!(
+        reports_before_shutdown >= 2,
+        "expected multiple reports over 100ms on a 30ms interval, got {reports_before_shutdown}"
+    );
+
+    // shutdown() must still be safe to call afterwards, resolve, and stop the reporter too.
     redrop::shutdown().await;
     assert_eq!(COMPLETED.load(Ordering::SeqCst), N);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        REPORTS.load(Ordering::SeqCst),
+        reports_before_shutdown,
+        "shutdown() should have stopped the periodic reporter"
+    );
 }
