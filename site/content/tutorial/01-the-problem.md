@@ -48,6 +48,43 @@ connections closing during a deploy. Spawn all of them unbounded, and you can ha
 they're talking to. Block on each one in turn, and cleanup that should take milliseconds takes
 minutes.
 
+## Prior art
+
+redrop isn't the first attempt at this. A few existing crates tackle the same problem:
+
+- **[`async-dropper`](https://crates.io/crates/async-dropper)** offers an `AsyncDrop` trait, with
+  two ways to use it: a derive macro (the type must implement `Default` and `PartialEq`, and the
+  drop fires when the value differs from its default), or an `AsyncDropper<T>` wrapper that owns
+  your value and spawns a detached future to clean it up.
+- **[`async_drop`](https://crates.io/crates/async_drop)** is smaller and similarly named: an
+  `AsyncDrop` trait returning a boxed future, plus a `Dropper<T>` wrapper that calls it when
+  dropped.
+- **The manual `tokio::spawn` idiom.** Before crates like these existed — and still often today —
+  people hand-roll this: implement `Drop` synchronously, pull the resource handles you need out
+  of `&mut self`, and `tokio::spawn` a task to close them, since you can't `.await` inside `drop`
+  itself.
+
+These all solve the single-value case reasonably well. What they don't address is the second
+problem above: many drops firing at once, with no shared queue, no backpressure, and no way to
+know cleanup actually finished before the process exits. redrop takes the same starting point —
+you still can't await inside `drop`, so cleanup still has to be handed off — but routes every
+`#[async_drop]` through one shared collector, so a burst of drops is queued and drained under a
+bounded concurrency limit instead of spawned unbounded, and `redrop::shutdown()` gives you an
+explicit `.await` point to guarantee the queue is drained before exit.
+
+Rust itself is working on closing this gap at the language level, too. Nightly has an experimental
+[`AsyncDrop` trait](https://doc.rust-lang.org/nightly/std/future/trait.AsyncDrop.html) behind the
+`#![feature(async_drop)]` gate, tracked in
+[rust-lang/rust#126482](https://github.com/rust-lang/rust/issues/126482) and described by the
+[async fundamentals initiative's async drop
+roadmap](https://rust-lang.github.io/async-fundamentals-initiative/roadmap/async_drop.html). It's
+the real, compiler-integrated version of what this crate is approximating — an actual
+`async fn drop`. It's also unstable, with no stabilization date, and existing code needs something
+that works on stable Rust today. redrop is meant as a bridge: a proc-macro `#[async_drop]` that
+gets you most of the ergonomics now, so that migrating to the language feature later — if and when
+it stabilizes with a similar shape — should mean deleting the macro, not rewriting the cleanup
+logic.
+
 ## What we actually want
 
 We want something that:
