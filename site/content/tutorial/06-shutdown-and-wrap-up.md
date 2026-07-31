@@ -58,8 +58,9 @@ Over this tutorial, we:
 
 ## Where to go from here
 
-- The `showcase/` crate in the repository is the complete, runnable version of everything in
-  this tutorial — read it end to end now that you know what each piece is doing.
+- The [`showcase/`](https://github.com/AndyGauge/redrop/tree/main/showcase) crate in the
+  repository is the complete, runnable version of everything in this tutorial — read it end to
+  end now that you know what each piece is doing.
 - The `redrop` crate's own top-level documentation covers the same ground in reference form,
   useful once you're past the "first time" stage and just need to look something up.
 
