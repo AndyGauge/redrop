@@ -63,6 +63,17 @@
 //! `tokio` feature, [`start_periodic_reporting`] pushes [`stats`] snapshots to a callback of your
 //! choice on an interval — [`DEFAULT_REPORTING_INTERVAL`] is 5 seconds — instead of you having to
 //! poll for them.
+//!
+//! # Crash recovery
+//!
+//! [`shutdown`] waits as long as it takes for every collected drop to finish, which is right for
+//! a clean exit but wrong for one under time pressure (a container orchestrator's SIGTERM grace
+//! period, say). With the `journal` feature, [`shutdown_with_timeout`] gives up after a deadline
+//! instead — [`DEFAULT_JOURNAL_TIMEOUT`] is 5 seconds — and, for any type annotated
+//! `#[async_drop(journal)]` (rather than plain `#[async_drop]`), writes whatever's still
+//! outstanding to a journal file instead of losing it. Call [`init`] near the top of the next run
+//! of the same binary to pick that journal back up and resume those drops. See the [`journal`]
+//! module for the full setup.
 #![warn(missing_docs)]
 
 // Lets generated code refer to this crate as `::redrop` even when it's invoked from within
@@ -80,11 +91,22 @@ use std::time::{Duration, Instant};
 
 pub use redrop_macros::async_drop;
 
+#[cfg(feature = "journal")]
+pub mod journal;
+
+#[cfg(feature = "journal")]
+pub use journal::init;
+
 /// Support machinery for `#[async_drop]`-generated code. Not part of the public API: no
 /// stability guarantees, and there's normally no reason to call these directly.
 #[doc(hidden)]
 pub mod __private {
     use std::cell::Cell;
+
+    /// Re-exported so `#[async_drop(journal)]`-generated code can name this type without
+    /// requiring downstream crates to depend on `futures` directly.
+    #[cfg(feature = "journal")]
+    pub use futures::future::BoxFuture;
 
     thread_local! {
         // Set for the duration of `finalize`'s inner, real drop of an already-async-cleaned-up
@@ -108,6 +130,45 @@ pub mod __private {
             f.set(previous);
         });
     }
+
+    /// Wraps a diverted value for the duration of its trip through the collector, guaranteeing
+    /// [`finalize`] runs on it exactly once no matter how that trip ends.
+    ///
+    /// `is_finalizing` alone only protects the case where the collected future runs to
+    /// completion: `finalize` sets the flag, drops the value for real, and the generated
+    /// `Drop::drop` sees the flag and stands down. But a collected future can also be dropped
+    /// *without* completing -- `shutdown_with_timeout` giving up on it, or a runtime tearing down
+    /// with it still in flight -- and in that case the flag was never set. The captured value's
+    /// `Drop::drop` runs directly, sees `is_finalizing() == false`, and diverts *itself* right
+    /// back into the (possibly still-open) collector; if that new future is also abandoned before
+    /// running, the cycle repeats, unbounded -- a stack overflow, not a hang.
+    ///
+    /// `Guard` closes that gap by construction: it's built synchronously in `Drop::drop`, before
+    /// the value is ever handed to `enqueue` or captured by an `async move` block, so the value
+    /// is never reachable in its "bare" form again. Whether the guard is eventually consumed by
+    /// `async_drop()` finishing, or is itself dropped mid-poll (or never polled at all), its own
+    /// `Drop` impl is what performs the one and only `finalize` call.
+    pub struct Guard<T>(Option<T>);
+
+    impl<T> Guard<T> {
+        pub fn new(value: T) -> Self {
+            Guard(Some(value))
+        }
+
+        pub fn get_mut(&mut self) -> &mut T {
+            self.0
+                .as_mut()
+                .expect("Guard is only emptied by its own Drop impl")
+        }
+    }
+
+    impl<T> Drop for Guard<T> {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                finalize(value);
+            }
+        }
+    }
 }
 
 const DEFAULT_CONCURRENCY_LIMIT: usize = 32;
@@ -119,7 +180,10 @@ static CONCURRENCY_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_CONCURRENCY_LIM
 /// Takes effect immediately, including for a collector that is already draining: the pump loop
 /// re-reads this value on every iteration. Defaults to 32. Panics if `limit` is zero.
 pub fn set_concurrency_limit(limit: usize) {
-    assert!(limit > 0, "redrop concurrency limit must be greater than zero");
+    assert!(
+        limit > 0,
+        "redrop concurrency limit must be greater than zero"
+    );
     CONCURRENCY_LIMIT.store(limit, Ordering::Relaxed);
 }
 
@@ -139,7 +203,10 @@ enum DropPhase {
     /// Diverted by the generated `Drop::drop`; not yet admitted to run.
     Queued { queued_at: Instant },
     /// Admitted; `async_drop()` is actually executing now.
-    Running { queued_at: Instant, started_at: Instant },
+    Running {
+        queued_at: Instant,
+        started_at: Instant,
+    },
     /// Done. Carries the full timeline for [`record_completion`].
     Finished {
         queued_at: Instant,
@@ -150,7 +217,9 @@ enum DropPhase {
 
 impl DropPhase {
     fn queued_now() -> Self {
-        DropPhase::Queued { queued_at: Instant::now() }
+        DropPhase::Queued {
+            queued_at: Instant::now(),
+        }
     }
 
     /// Queued -> Running, capturing "now" as when it actually started. Called as the first thing
@@ -158,9 +227,10 @@ impl DropPhase {
     /// time -- however long the value sat waiting for a concurrency slot doesn't get folded in.
     fn start(self) -> Self {
         match self {
-            DropPhase::Queued { queued_at } => {
-                DropPhase::Running { queued_at, started_at: Instant::now() }
-            }
+            DropPhase::Queued { queued_at } => DropPhase::Running {
+                queued_at,
+                started_at: Instant::now(),
+            },
             already_past_queued => already_past_queued,
         }
     }
@@ -168,7 +238,10 @@ impl DropPhase {
     /// Running -> Finished, capturing "now" as when `async_drop()` actually returned.
     fn finish(self) -> Self {
         match self {
-            DropPhase::Running { queued_at, started_at } => DropPhase::Finished {
+            DropPhase::Running {
+                queued_at,
+                started_at,
+            } => DropPhase::Finished {
                 queued_at,
                 started_at,
                 finished_at: Instant::now(),
@@ -185,7 +258,12 @@ fn track(fut: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let phase = phase.start();
         fut.await;
-        if let DropPhase::Finished { queued_at, started_at, finished_at } = phase.finish() {
+        if let DropPhase::Finished {
+            queued_at,
+            started_at,
+            finished_at,
+        } = phase.finish()
+        {
             record_completion(queued_at, started_at, finished_at);
         }
     })
@@ -413,6 +491,23 @@ async fn pump(receiver: async_channel::Receiver<BoxFuture<'static, ()>>) {
     }
 }
 
+/// Waits for every collected async drop -- queued or already running -- to finish, respecting
+/// the configured concurrency limit while they drain. Shared by [`shutdown`] and (behind the
+/// `journal` feature) [`shutdown_with_timeout`], which differ only in what happens *around* this
+/// wait, not in how the wait itself works.
+async fn drain(collector: &'static Collector) {
+    #[cfg(feature = "tokio")]
+    {
+        let handle = collector.daemon.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+            return;
+        }
+    }
+
+    pump(collector.receiver.clone()).await;
+}
+
 /// Closes redrop's queue and waits for every collected async drop — queued or already running —
 /// to finish, respecting the configured concurrency limit while they drain.
 ///
@@ -425,19 +520,56 @@ pub async fn shutdown() {
     collector.sender.close();
 
     #[cfg(feature = "tokio")]
-    {
-        if let Some(reporter) = collector.reporter.lock().unwrap().take() {
-            reporter.abort();
-        }
-
-        let handle = collector.daemon.lock().unwrap().take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
-            return;
-        }
+    if let Some(reporter) = collector.reporter.lock().unwrap().take() {
+        reporter.abort();
     }
 
-    pump(collector.receiver.clone()).await;
+    drain(collector).await;
+}
+
+/// A reasonable default for [`shutdown_with_timeout`] if you don't have a more specific deadline
+/// in mind.
+#[cfg(feature = "journal")]
+pub const DEFAULT_JOURNAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Like [`shutdown`], but gives up after `timeout` instead of waiting indefinitely. Whatever's
+/// still queued or running for a `#[async_drop(journal)]` type at that point is written to the
+/// journal file (see the [`journal`] module) instead of being silently lost, and this function
+/// then returns -- it does not touch the process itself, and does not wait any further. Anything
+/// left running in the background (e.g. the `tokio` feature's daemon) keeps going on its own;
+/// this function just stops waiting for it.
+///
+/// Values dropped through plain `#[async_drop]` (not `#[async_drop(journal)]`) can't be
+/// journaled — there's no serializable snapshot to write — so if any are still outstanding when
+/// `timeout` elapses, they're simply lost, the same as an abandoned unstructured `tokio::spawn`
+/// would be. The line this prints to stderr on timeout says how many of each.
+///
+/// Closes redrop's queue permanently, exactly like [`shutdown`] — don't call this and then expect
+/// to enqueue more drops in the same process afterwards. Uses a plain OS thread to track the
+/// deadline, so — like the rest of redrop without the `tokio` feature — it doesn't require an
+/// async runtime to be available just to time out.
+#[cfg(feature = "journal")]
+pub async fn shutdown_with_timeout(timeout: Duration) {
+    let collector = collector();
+    collector.sender.close();
+
+    #[cfg(feature = "tokio")]
+    if let Some(reporter) = collector.reporter.lock().unwrap().take() {
+        reporter.abort();
+    }
+
+    let (deadline_tx, deadline_rx) = async_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        let _ = deadline_tx.try_send(());
+    });
+
+    futures::select_biased! {
+        _ = drain(collector).fuse() => {}
+        _ = deadline_rx.recv().fuse() => {
+            journal::write_on_timeout();
+        }
+    }
 }
 
 // The collector is a process-wide singleton (`static COLLECTOR: OnceLock<Collector>`), and
@@ -495,16 +627,26 @@ mod tests {
 
         futures::executor::block_on(shutdown());
 
-        assert_eq!(COMPLETED.load(Ordering::SeqCst), N, "every collected drop should run");
+        assert_eq!(
+            COMPLETED.load(Ordering::SeqCst),
+            N,
+            "every collected drop should run"
+        );
         assert!(
             MAX_CONCURRENT.load(Ordering::SeqCst) <= LIMIT,
             "collector let more than the configured limit run at once"
         );
 
         let after = stats();
-        assert_eq!(after.queued, 0, "nothing should still be waiting for a slot");
+        assert_eq!(
+            after.queued, 0,
+            "nothing should still be waiting for a slot"
+        );
         assert_eq!(after.in_flight, 0, "nothing should still be running");
-        assert_eq!(after.completed, N, "stats().completed should match what actually ran");
+        assert_eq!(
+            after.completed, N,
+            "stats().completed should match what actually ran"
+        );
 
         assert_eq!(
             completed_in_last(Duration::from_secs(60)),

@@ -22,8 +22,48 @@ use syn::{parse_macro_input, ImplItem, ItemImpl};
 /// `Drop::drop` only receives `&mut self`; the macro uses `mem::take` to move an owned copy out
 /// so its async cleanup can run after `drop` returns. `Send + 'static` is needed so the resulting
 /// future can be queued and polled by redrop's collector.
+///
+/// # `#[async_drop(journal)]`
+///
+/// Requires the `journal` feature on `redrop`. In addition to the requirements above, the type
+/// must implement `serde::Serialize + serde::de::DeserializeOwned`. The value taken by
+/// `mem::take` is serialized eagerly (before its `async_drop` future is even queued), so that if
+/// `redrop::shutdown_with_timeout` gives up while this value's cleanup is still outstanding, that
+/// serialized snapshot — not the live future — is what gets written to the journal for recovery
+/// on the next run. See the `redrop::journal` module for the full picture.
+///
+/// ```ignore
+/// #[derive(Default, serde::Serialize, serde::Deserialize)]
+/// struct Connection { id: u64 }
+///
+/// #[redrop::async_drop(journal)]
+/// impl Connection {
+///     async fn async_drop(&mut self) {
+///         // ...
+///     }
+/// }
+/// ```
 #[proc_macro_attribute]
-pub fn async_drop(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn async_drop(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let journal = if attr.is_empty() {
+        false
+    } else {
+        match syn::parse::<syn::Ident>(attr) {
+            Ok(ident) if ident == "journal" => true,
+            Ok(other) => {
+                return syn::Error::new_spanned(
+                    other,
+                    "#[redrop::async_drop(...)] only accepts `journal`, e.g. \
+                     `#[redrop::async_drop(journal)]` — for the plain case, leave off the \
+                     parentheses entirely",
+                )
+                .to_compile_error()
+                .into();
+            }
+            Err(e) => return e.to_compile_error().into(),
+        }
+    };
+
     let input = parse_macro_input!(item as ItemImpl);
 
     if let Some((_, trait_path, _)) = &input.trait_ {
@@ -75,8 +115,52 @@ pub fn async_drop(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let self_ty = &input.self_ty;
     let (impl_generics, _ty_generics, where_clause) = input.generics.split_for_impl();
 
+    let drop_body = if journal {
+        quote! {
+            let __redrop_owned: #self_ty = ::core::mem::take(self);
+            ::redrop::journal::enqueue_tracked(__redrop_owned);
+        }
+    } else {
+        quote! {
+            let __redrop_owned: #self_ty = ::core::mem::take(self);
+            // Built here, synchronously, before the value is ever handed to `enqueue` or
+            // captured by the `async move` block below -- see `Guard`'s docs for why that
+            // ordering matters (it's what keeps an abandoned, never-finished future from
+            // re-diverting its captured value into the collector forever).
+            let mut __redrop_guard = ::redrop::__private::Guard::new(__redrop_owned);
+            ::redrop::enqueue(async move {
+                let _ = __redrop_guard.get_mut().async_drop().await;
+            });
+        }
+    };
+
+    let journal_impl = journal.then(|| {
+        quote! {
+            #[automatically_derived]
+            impl #impl_generics ::redrop::journal::Journaled for #self_ty #where_clause {
+                fn type_tag() -> &'static str {
+                    ::core::any::type_name::<#self_ty>()
+                }
+
+                fn run(self) -> ::redrop::__private::BoxFuture<'static, ()> {
+                    // Guard built synchronously, before the `async move` block -- see `Guard`'s
+                    // docs; the boxed future returned here may be dropped without ever being
+                    // polled (e.g. abandoned in the collector queue), and the guard has to
+                    // already be in place for that case too, not just the "polled but never
+                    // finishes" one.
+                    let mut __redrop_guard = ::redrop::__private::Guard::new(self);
+                    ::std::boxed::Box::pin(async move {
+                        let _ = __redrop_guard.get_mut().async_drop().await;
+                    })
+                }
+            }
+        }
+    });
+
     let expanded = quote! {
         #input
+
+        #journal_impl
 
         #[automatically_derived]
         impl #impl_generics ::core::ops::Drop for #self_ty #where_clause {
@@ -89,12 +173,7 @@ pub fn async_drop(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 if ::redrop::__private::is_finalizing() {
                     return;
                 }
-                let __redrop_owned: #self_ty = ::core::mem::take(self);
-                ::redrop::enqueue(async move {
-                    let mut __redrop_owned = __redrop_owned;
-                    let _ = __redrop_owned.async_drop().await;
-                    ::redrop::__private::finalize(__redrop_owned);
-                });
+                #drop_body
             }
         }
     };
